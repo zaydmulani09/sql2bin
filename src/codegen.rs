@@ -168,7 +168,7 @@ pub fn hash_c(t: Ty, x: &str) -> String {
         Ty::Dbl => format!("hdbl({})", x),
         Ty::Huge => format!("hi128({})", x),
         Ty::Dec(p, _) if p > 18 => format!("hi128({})", x),
-        Ty::Date => format!("h64((uint64_t)(int64_t)({}))", x),
+        Ty::Date | Ty::Ts => format!("h64((uint64_t)(int64_t)({}))", x),
         _ => format!("h64((uint64_t)({}))", x),
     }
 }
@@ -203,6 +203,7 @@ fn out_c(t: Ty, x: &str) -> String {
         Ty::Dec(_, s) => format!("out_dec({}, {})", x, s),
         Ty::Dbl => format!("out_dbl({})", x),
         Ty::Date => format!("out_date({})", x),
+        Ty::Ts => format!("out_ts({})", x),
         Ty::Str => format!("out_str({})", x),
         Ty::Bool => format!("out_bool({})", x),
     }
@@ -214,7 +215,7 @@ fn parse_c(t: Ty, k: usize, name: &str) -> String {
         Ty::Int | Ty::Huge => format!("p_int(fs[{k}], fe[{k}], {n})"),
         Ty::Dec(p, s) => format!("p_dec(fs[{k}], fe[{k}], {s}, {p}, {n})"),
         Ty::Dbl => format!("p_dbl(fs[{k}], fe[{k}], {n})"),
-        Ty::Date => format!("p_date(fs[{k}], fe[{k}], {n})"),
+        Ty::Date | Ty::Ts => format!("p_date(fs[{k}], fe[{k}], {n})"),
         Ty::Str => format!("p_str(fs[{k}], fe[{k}])"),
         Ty::Bool => format!("p_bool(fs[{k}], fe[{k}], {n})"),
     }
@@ -438,6 +439,7 @@ impl<'a> Gen<'a> {
                     "d_quarter" => format!("((d_month({}) - 1) / 3 + 1)", a[0]),
                     "d_add_days" => format!("((int32_t)({} + {}))", a[0], a[1]),
                     "d_add_months" => format!("d_add_months({}, {})", a[0], a[1]),
+                    "ts_date" => a[0].clone(),
                     "d_sub" => format!("((int64_t){} - (int64_t){})", a[0], a[1]),
                     "greatest" | "least" => {
                         let mut acc = a[0].clone();
@@ -466,10 +468,11 @@ impl<'a> Gen<'a> {
                     format!("({}->a{} / (double){}->c{})", g, j, g, j)
                 } else {
                     let grouped = !self.p.keys.is_empty();
+                    let has_sum = self.p.aggs.iter().any(|b| b.kind == AggKind::Sum && b.arg.as_ref().map(|x| x.sig()) == a.arg.as_ref().map(|x| x.sig()));
                     let f = match at {
-                        Ty::Dec(p, _) if p <= 9 && grouped => "avg_db",
-                        Ty::Dec(..) => "avg_dd",
-                        _ if grouped => "avg_ld",
+                        Ty::Dec(..) if has_sum => "avg_dd",
+                        Ty::Dec(..) => "avg_ld",
+                        _ if grouped && !has_sum => "avg_ld",
                         _ => "avg_dd",
                     };
                     format!("{}({}->a{}, {}->c{}, {})", f, g, j, g, j, at.scale())
@@ -510,6 +513,8 @@ impl<'a> Gen<'a> {
             (Ty::Dec(_, s), Ty::Str) => format!("s_from_dec({}, {})", x, s),
             (Ty::Dbl, Ty::Str) => format!("s_from_dbl({})", x),
             (Ty::Date, Ty::Str) => format!("s_from_date({})", x),
+            (Ty::Ts, Ty::Str) => format!("s_from_ts({})", x),
+            (Ty::Date, Ty::Ts) | (Ty::Ts, Ty::Date) => x.to_string(),
             (Ty::Bool, Ty::Str) => format!("s_from_bool({})", x),
             (Ty::Str, t) => {
                 let v = format!("_cs{}", self.fresh());
@@ -517,7 +522,7 @@ impl<'a> Gen<'a> {
                     Ty::Int | Ty::Huge => format!("p_int({v}.p, {v}.p + {v}.n, \"CAST\")"),
                     Ty::Dbl => format!("p_dbl({v}.p, {v}.p + {v}.n, \"CAST\")"),
                     Ty::Dec(p, s) => format!("p_dec({v}.p, {v}.p + {v}.n, {}, {}, \"CAST\")", s, p.min(18)),
-                    Ty::Date => format!("p_date({v}.p, {v}.p + {v}.n, \"CAST\")"),
+                    Ty::Date | Ty::Ts => format!("p_date({v}.p, {v}.p + {v}.n, \"CAST\")"),
                     Ty::Bool => format!("p_bool({v}.p, {v}.p + {v}.n, \"CAST\")"),
                     Ty::Str => v.clone(),
                 };
@@ -1261,9 +1266,9 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
         }
         s.push_str("    phase(\"open\");\n");
         for (li, l) in p.levels.iter().enumerate() {
-            let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx));\n    build_index_{li}(cxs);\n    phase(\"build {name}\");", t = l.table, li = li, name = p.tables[l.table].alias);
+            let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx), {m});\n    build_index_{li}(cxs);\n    phase(\"build {name}\");", t = l.table, li = li, name = p.tables[l.table].alias, m = p.tables[l.table].multiline as i32);
         }
-        let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx));\n    phase(\"scan {name}\");", t = p.probe, name = p.tables[p.probe].alias);
+        let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx), {m});\n    phase(\"scan {name}\");", t = p.probe, name = p.tables[p.probe].alias, m = p.tables[p.probe].multiline as i32);
         s.push_str("    finish(cxs);\n    phase(\"done\");\n    return 0;\n}\n");
         self.o.push_str(&s);
     }

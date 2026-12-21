@@ -8,6 +8,7 @@ pub enum Ty {
     Dec(u8, u8),
     Dbl,
     Date,
+    Ts,
     Str,
     Bool,
 }
@@ -25,7 +26,7 @@ impl Ty {
                 }
             }
             Ty::Dbl => "double",
-            Ty::Date => "int32_t",
+            Ty::Date | Ty::Ts => "int32_t",
             Ty::Str => "str_t",
             Ty::Bool => "int",
         }
@@ -38,6 +39,7 @@ impl Ty {
             Ty::Dec(p, s) => format!("DECIMAL({},{})", p, s),
             Ty::Dbl => "DOUBLE".into(),
             Ty::Date => "DATE".into(),
+            Ty::Ts => "TIMESTAMP".into(),
             Ty::Str => "VARCHAR".into(),
             Ty::Bool => "BOOLEAN".into(),
         }
@@ -50,6 +52,7 @@ impl Ty {
             Ty::Dec(p, s) => format!("decimal({},{})", p, s),
             Ty::Dbl => "double".into(),
             Ty::Date => "date".into(),
+            Ty::Ts => "timestamp".into(),
             Ty::Str => "varchar".into(),
             Ty::Bool => "boolean".into(),
         }
@@ -82,7 +85,7 @@ pub struct Table {
     pub header_line: String,
     pub cols: Vec<Column>,
     pub size: u64,
-    pub parquet: bool,
+    pub multiline: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -453,7 +456,8 @@ pub fn sniff(path: &str, alias: &str, opts: &SniffOpts) -> Result<Table, String>
         }
     }
     let header_line = if header { String::from_utf8_lossy(lines[0]).into_owned() } else { String::new() };
-    Ok(Table { path: path.to_string(), alias: alias.to_string(), delim, header, header_line, cols, size, parquet: false })
+    let multiline = has_quoted_newline(&head);
+    Ok(Table { path: path.to_string(), alias: alias.to_string(), delim, header, header_line, cols, size, multiline })
 }
 
 fn compatible(v: Ty, col: Ty) -> bool {
@@ -490,4 +494,16 @@ pub fn parse_type(s: &str) -> Result<Ty, String> {
         "bool" | "boolean" => Ty::Bool,
         _ => return Err(format!("unknown type {}", s)),
     })
+}
+
+fn has_quoted_newline(buf: &[u8]) -> bool {
+    let mut inq = false;
+    for &c in buf {
+        if c == b'"' {
+            inq = !inq;
+        } else if inq && (c == b'\n' || c == b'\r') {
+            return true;
+        }
+    }
+    false
 }

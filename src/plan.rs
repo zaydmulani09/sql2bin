@@ -25,7 +25,6 @@ pub enum AggKind {
 pub struct Agg {
     pub kind: AggKind,
     pub arg: Option<TE>,
-    pub ty: Ty,
     pub key: String,
 }
 
@@ -209,6 +208,8 @@ pub fn lit_cast(lv: &Lv, from: Ty, to: Ty) -> Option<TE> {
             Lv::D(*v as f64 / P10F[s as usize])
         }
         (Lv::S(s), Ty::Str, Ty::Date) => Lv::Date(parse_date(s.trim())?),
+        (Lv::S(s), Ty::Str, Ty::Ts) => Lv::Date(parse_date(s.trim().trim_end_matches(" 00:00:00"))?),
+        (Lv::Date(z), Ty::Date, Ty::Ts) => Lv::Date(*z),
         (Lv::S(s), Ty::Str, Ty::Int) => Lv::I(s.trim().parse::<i64>().ok()? as i128),
         (Lv::S(s), Ty::Str, Ty::Dbl) => Lv::D(s.trim().parse::<f64>().ok()?),
         (Lv::S(s), Ty::Str, Ty::Dec(_, sc)) => {
@@ -279,6 +280,7 @@ pub fn cast(e: TE, to: Ty) -> Result<TE, String> {
         (_, Ty::Str) => true,
         (Ty::Str, _) => true,
         (Ty::Bool, Ty::Int) | (Ty::Int, Ty::Bool) => true,
+        (Ty::Date, Ty::Ts) | (Ty::Ts, Ty::Date) => true,
         _ => false,
     };
     if !ok {
@@ -313,6 +315,9 @@ fn common(a: &TE, b: &TE) -> Result<Ty, String> {
     let tb = b.ty();
     if ta == tb {
         return Ok(ta);
+    }
+    if (ta == Ty::Date && tb == Ty::Ts) || (ta == Ty::Ts && tb == Ty::Date) {
+        return Ok(Ty::Ts);
     }
     if ta.is_num() && tb.is_num() {
         if ta == Ty::Dbl || tb == Ty::Dbl {
@@ -476,6 +481,9 @@ impl<'a> Binder<'a> {
                     TypeName::Date => Ty::Date,
                     TypeName::Bool => Ty::Bool,
                 };
+                if to == Ty::Date && xe.ty() == Ty::Ts {
+                    return Ok(TE::Call("ts_date".into(), vec![xe], Ty::Date));
+                }
                 if to == Ty::Date && xe.ty() != Ty::Str && xe.ty() != Ty::Date {
                     return Err(format!("cannot cast {} to DATE", xe.ty().name()));
                 }
@@ -552,7 +560,7 @@ impl<'a> Binder<'a> {
                 if let Expr::Interval(n, u) = r {
                     let a = self.bind(l)?;
                     let a = if is_str_lit(&a) { cast(a, Ty::Date)? } else { a };
-                    if a.ty() != Ty::Date {
+                    if a.ty() != Ty::Date && a.ty() != Ty::Ts {
                         return Err("INTERVAL arithmetic needs a DATE".into());
                     }
                     let k = if op == "-" {
@@ -567,7 +575,7 @@ impl<'a> Binder<'a> {
                 if let Expr::Interval(n, u) = l {
                     if op == "+" {
                         let b = self.bind(r)?;
-                        if b.ty() == Ty::Date {
+                        if b.ty() == Ty::Date || b.ty() == Ty::Ts {
                             return Ok(date_interval(b, *n, u));
                         }
                     }
@@ -632,7 +640,7 @@ impl<'a> Binder<'a> {
                     return Ok(TE::AggRef(i, ty));
                 }
             }
-            self.aggs.push(Agg { kind, arg, ty, key });
+            self.aggs.push(Agg { kind, arg, key });
             return Ok(TE::AggRef(self.aggs.len() - 1, ty));
         }
         if distinct || star {
@@ -781,7 +789,7 @@ impl<'a> Binder<'a> {
 
 fn date_arg(e: TE) -> Result<TE, String> {
     let e = if is_str_lit(&e) { cast(e, Ty::Date)? } else { e };
-    if e.ty() != Ty::Date {
+    if e.ty() != Ty::Date && e.ty() != Ty::Ts {
         return Err("expected a DATE".into());
     }
     Ok(e)
@@ -817,12 +825,12 @@ fn date_interval(a: TE, k: i64, unit: &str) -> TE {
     };
     if let TE::Lit(Lv::Date(z), _) = a {
         let z = if months != 0 { add_months(z, months) } else { z + days as i32 };
-        return TE::Lit(Lv::Date(z), Ty::Date);
+        return TE::Lit(Lv::Date(z), Ty::Ts);
     }
     if months != 0 {
-        TE::Call("d_add_months".into(), vec![a, TE::Lit(Lv::I(months as i128), Ty::Int)], Ty::Date)
+        TE::Call("d_add_months".into(), vec![a, TE::Lit(Lv::I(months as i128), Ty::Int)], Ty::Ts)
     } else {
-        TE::Call("d_add_days".into(), vec![a, TE::Lit(Lv::I(days as i128), Ty::Int)], Ty::Date)
+        TE::Call("d_add_days".into(), vec![a, TE::Lit(Lv::I(days as i128), Ty::Int)], Ty::Ts)
     }
 }
 
@@ -874,6 +882,9 @@ pub fn arith(op: &str, a: TE, b: TE) -> Result<TE, String> {
     };
     let ta = a.ty();
     let tb = b.ty();
+    if ta == Ty::Ts || tb == Ty::Ts {
+        return Err("arithmetic on TIMESTAMP values is not supported".into());
+    }
     if ta == Ty::Date || tb == Ty::Date {
         return match (op, ta, tb) {
             ("+", Ty::Date, Ty::Int) => Ok(TE::Call("d_add_days".into(), vec![a, b], Ty::Date)),

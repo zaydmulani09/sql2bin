@@ -137,7 +137,7 @@ static void run_threads(task_fn fn, void *ctx) {
 
 #define CHUNK_SZ ((size_t)4 << 20)
 typedef void (*scan_fn)(void *cx, const file_t *f, size_t lo, size_t hi);
-typedef struct { file_t *f; size_t nch; size_t next; scan_fn scan; char *cxs; size_t cxsz; } job_t;
+typedef struct { file_t *f; size_t nch; size_t next; size_t chunk; scan_fn scan; char *cxs; size_t cxsz; } job_t;
 
 static void job_worker(void *jv, int tid) {
     job_t *j = jv;
@@ -146,7 +146,7 @@ static void job_worker(void *jv, int tid) {
     for (;;) {
         size_t k = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
         if (k >= j->nch || g_stop) break;
-        size_t lo = f->start + k * CHUNK_SZ, hi = lo + CHUNK_SZ;
+        size_t lo = f->start + k * j->chunk, hi = lo + j->chunk;
         if (hi > f->size) hi = f->size;
         lo = line_after(f, lo);
         hi = line_after(f, hi);
@@ -157,10 +157,11 @@ static void job_worker(void *jv, int tid) {
     }
 }
 
-static void scan_file(file_t *f, scan_fn scan, void *cxs, size_t cxsz) {
+static void scan_file(file_t *f, scan_fn scan, void *cxs, size_t cxsz, int single) {
     job_t j;
     j.f = f;
-    j.nch = f->size > f->start ? (f->size - f->start + CHUNK_SZ - 1) / CHUNK_SZ : 0;
+    j.chunk = single ? (f->size - f->start + 1) : CHUNK_SZ;
+    j.nch = f->size > f->start ? (f->size - f->start + j.chunk - 1) / j.chunk : 0;
     j.next = 0;
     j.scan = scan;
     j.cxs = cxs;
@@ -602,6 +603,7 @@ static void out_date(int32_t z) {
     else n = sprintf(b, "%d-%02d-%02d", y, m, d);
     ob_put(b, (size_t)n);
 }
+static void out_ts(int32_t z) { out_date(z); ob_put(" 00:00:00", 9); }
 static void out_bool(int v) { if (v) ob_put("true", 4); else ob_put("false", 5); }
 static void out_str(str_t s) {
     if (g_format == 1) { ob_put(s.p, (size_t)s.n); return; }
@@ -774,3 +776,4 @@ static str_t s_from_dec(i128 v, int scale) {
 static str_t s_from_dbl(double v) { char b[64]; int n = fmt_dbl(b, v); char *p = arena_alloc((size_t)n); memcpy(p, b, (size_t)n); return (str_t){p, n}; }
 static str_t s_from_date(int32_t z) { int y, m, d; civil_from_days(z, &y, &m, &d); char *p = arena_alloc(16); int n = sprintf(p, "%04d-%02d-%02d", y, m, d); return (str_t){p, n}; }
 static str_t s_from_bool(int v) { return v ? (str_t){"true", 4} : (str_t){"false", 5}; }
+static str_t s_from_ts(int32_t z) { str_t d = s_from_date(z); char *p = arena_alloc((size_t)d.n + 9); memcpy(p, d.p, (size_t)d.n); memcpy(p + d.n, " 00:00:00", 9); return (str_t){p, d.n + 9}; }
