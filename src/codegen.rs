@@ -93,6 +93,9 @@ pub struct Gen<'a> {
     parse: Vec<Vec<usize>>,
     store: Vec<Vec<usize>>,
     level_of: Vec<Option<usize>>,
+    nested: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+    build_order: Vec<usize>,
     tmp: std::cell::Cell<usize>,
     stage1_keys: Vec<TE>,
     has_distinct: bool,
@@ -303,7 +306,41 @@ impl<'a> Gen<'a> {
             stage1_keys.push(d.clone());
         }
         let keep = p.tables.iter().any(|t| t.parquet);
-        Gen { p, o: String::new(), parse, store, level_of, tmp: std::cell::Cell::new(0), stage1_keys, has_distinct, keep }
+        let nl = p.levels.len();
+        let mut nested = vec![None; nl];
+        let mut children = vec![Vec::new(); nl];
+        for (li, l) in p.levels.iter().enumerate() {
+            let mut refs = BTreeSet::new();
+            for e in &l.probe_keys {
+                for t in e.tables() {
+                    refs.insert(t);
+                }
+            }
+            if refs.len() == 1 {
+                let pt = *refs.iter().next().unwrap();
+                if pt != p.probe {
+                    if let Some(pl) = level_of[pt] {
+                        if pl < li {
+                            nested[li] = Some(pl);
+                            children[pl].push(li);
+                        }
+                    }
+                }
+            }
+        }
+        fn post_order(li: usize, ch: &Vec<Vec<usize>>, out: &mut Vec<usize>) {
+            for &c in &ch[li] {
+                post_order(c, ch, out);
+            }
+            out.push(li);
+        }
+        let mut build_order = Vec::new();
+        for li in 0..nl {
+            if nested[li].is_none() {
+                post_order(li, &children, &mut build_order);
+            }
+        }
+        Gen { p, o: String::new(), parse, store, level_of, nested, children, build_order, tmp: std::cell::Cell::new(0), stage1_keys, has_distinct, keep }
     }
 
     fn fresh(&self) -> usize {
@@ -579,6 +616,9 @@ impl<'a> Gen<'a> {
             for &c in &self.store[t] {
                 let _ = writeln!(s, "    {} c{};", p.tables[t].cols[c].ty.cty(), c);
             }
+            for &c in &self.children[li] {
+                let _ = writeln!(s, "    uint32_t r{};", c);
+            }
             let _ = write!(s, "}} B{};\ntypedef struct {{ B{} *rows; uint32_t *heads, *next; size_t n, mask; }} J{}_t;\nstatic J{}_t J{};\n", li, li, li, li, li);
             self.o.push_str(&s);
         }
@@ -636,9 +676,10 @@ impl<'a> Gen<'a> {
         } else {
             self.gen_proj_helpers();
         }
-        for (li, l) in p.levels.iter().enumerate() {
-            self.gen_build_row(li, l.table);
-            self.gen_scanner(l.table);
+        for li in self.build_order.clone() {
+            let t = p.levels[li].table;
+            self.gen_build_row(li, t);
+            self.gen_scanner(t);
             self.gen_build_index(li);
         }
         self.gen_probe_row();
@@ -895,21 +936,56 @@ static inline void r_heap(Ctx *cx, const R *r, size_t k) {
                 self.emit_parse(t, c, "    ", &mut s);
             }
         }
-        let _ = writeln!(s, "    B{} b;", li);
+        let _ = writeln!(s, "    B{} bb;", li);
         for &c in &self.store[t] {
-            let _ = writeln!(s, "    b.c{} = {};", c, self.keep_c(p.tables[t].cols[c].ty, &format!("v{}", c)));
+            let _ = writeln!(s, "    bb.c{} = {};", c, self.keep_c(p.tables[t].cols[c].ty, &format!("v{}", c)));
         }
         let mut hk = Vec::new();
         for (k, e) in p.levels[li].build_keys.iter().enumerate() {
-            let _ = writeln!(s, "    b.k{} = {};", k, self.keep_c(e.ty(), &self.ce(e, &colf, "g")));
-            hk.push((e.ty(), format!("b.k{}", k)));
+            let _ = writeln!(s, "    bb.k{} = {};", k, self.keep_c(e.ty(), &self.ce(e, &colf, "g")));
+            hk.push((e.ty(), format!("bb.k{}", k)));
         }
-        let _ = writeln!(s, "    b.h = {};", self.key_hash(&hk));
+        let _ = writeln!(s, "    bb.h = {};", self.key_hash(&hk));
+        let level_of = self.level_of.clone();
+        let pcolf = move |tt: usize, c: usize| -> String {
+            if tt == t {
+                format!("v{}", c)
+            } else {
+                format!("b{}->c{}", level_of[tt].unwrap(), c)
+            }
+        };
+        let mut ind = String::from("    ");
+        for &ch in &self.children[li] {
+            let cl = &p.levels[ch];
+            let mut ck = Vec::new();
+            for (k, e) in cl.probe_keys.iter().enumerate() {
+                let _ = writeln!(s, "{}const {} pn{}_{} = {};", ind, e.ty().cty(), ch, k, self.ce(e, &pcolf, "g"));
+                ck.push((e.ty(), format!("pn{}_{}", ch, k)));
+            }
+            let _ = writeln!(s, "{}const uint64_t hn{} = {};", ind, ch, self.key_hash(&ck));
+            let _ = writeln!(s, "{}for (uint32_t j{c} = J{c}.heads[hn{c} & J{c}.mask]; j{c}; j{c} = J{c}.next[j{c} - 1]) {{", ind, c = ch);
+            ind.push_str("    ");
+            let eqs: Vec<String> = ck.iter().enumerate().map(|(k, (ty, x))| eq_c(*ty, &format!("b{}->k{}", ch, k), x)).collect();
+            let _ = writeln!(s, "{}const B{c} *b{c} = &J{c}.rows[j{c} - 1];", ind, c = ch);
+            let _ = writeln!(s, "{}if (b{c}->h != hn{c} || !({})) continue;", ind, eqs.join(" && "), c = ch);
+            for r in &cl.resid {
+                if r.tables().iter().all(|&x| x == t || x == cl.table) {
+                    let _ = writeln!(s, "{}if (!{}) continue;", ind, self.ce(r, &pcolf, "g"));
+                }
+            }
+            let _ = writeln!(s, "{}bb.r{c} = j{c} - 1;", ind, c = ch);
+        }
         let _ = writeln!(
             s,
-            "    if (cx->bn{li} == cx->bc{li}) {{ cx->bc{li} = cx->bc{li} ? cx->bc{li} * 2 : 1024; cx->bv{li} = xrealloc(cx->bv{li}, cx->bc{li} * sizeof(B{li})); }}\n    cx->bv{li}[cx->bn{li}++] = b;\n}}",
-            li = li
+            "{ind}if (cx->bn{li} == cx->bc{li}) {{ cx->bc{li} = cx->bc{li} ? cx->bc{li} * 2 : 1024; cx->bv{li} = xrealloc(cx->bv{li}, cx->bc{li} * sizeof(B{li})); }}\n{ind}cx->bv{li}[cx->bn{li}++] = bb;",
+            li = li,
+            ind = ind
         );
+        while ind.len() > 4 {
+            ind.truncate(ind.len() - 4);
+            let _ = writeln!(s, "{}}}", ind);
+        }
+        s.push_str("}\n");
         self.o.push_str(&s);
     }
 
@@ -1034,6 +1110,17 @@ static void build_index_{li}(Ctx *cxs) {{
         }
         let mut ind = String::from("    ");
         for (li, l) in p.levels.iter().enumerate() {
+            if let Some(pl) = self.nested[li] {
+                let _ = writeln!(s, "{}const B{li} *b{li} = &J{li}.rows[b{pl}->r{li}];", ind, li = li, pl = pl);
+                let ptab = p.levels[pl].table;
+                for r in &l.resid {
+                    if !r.tables().iter().all(|&x| x == ptab || x == l.table) {
+                        self.ensure_parsed(pt, r, &mut parsed, &ind, &mut s);
+                        let _ = writeln!(s, "{}if (!{}) continue;", ind, self.ce(r, &colf, "g"));
+                    }
+                }
+                continue;
+            }
             let mut hk = Vec::new();
             for e in &l.probe_keys {
                 self.ensure_parsed(pt, e, &mut parsed, &ind, &mut s);
@@ -1368,7 +1455,8 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
             s.push_str("    size_t lim = ((size_t)8 << 20) / sizeof(G);\n    if (lim < 16384) lim = 16384;\n    if (lim > 262144) lim = 262144;\n    if (getenv(\"SQL2BIN_HTLIM\")) lim = (size_t)atol(getenv(\"SQL2BIN_HTLIM\"));\n    for (int t = 0; t < g_nthreads; t++) { ht_init(&cxs[t].ht, lim); cxs[t].ht.lim = lim; }\n");
         }
         s.push_str("    phase(\"open\");\n");
-        for (li, l) in p.levels.iter().enumerate() {
+        for &li in &self.build_order {
+            let l = &p.levels[li];
             let _ = writeln!(s, "    {}\n    build_index_{li}(cxs);\n    phase(\"build {name}\");", self.scan_call(l.table), li = li, name = p.tables[l.table].alias);
         }
         let _ = writeln!(s, "    {}\n    phase(\"scan {name}\");", self.scan_call(p.probe), name = p.tables[p.probe].alias);

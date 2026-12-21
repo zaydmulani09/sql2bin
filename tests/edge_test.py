@@ -148,6 +148,17 @@ def main():
             "SELECT count(DISTINCT txt), sum(id) FROM t",
             "SELECT id, txt FROM t WHERE val > 999 ORDER BY val DESC, id LIMIT 7",
         ])
+        pa_ = os.path.join(tmp, "fact.csv")
+        pb_ = os.path.join(tmp, "dim1.csv")
+        pc_ = os.path.join(tmp, "dim2.csv")
+        write(pa_, "id,k,v\n" + "".join(f"{i},{i % 13},{i % 7}\n" for i in range(5000)) + "".join(f"{i},{i % 13},{i % 7}\n" for i in range(5000, 6000)))
+        write(pb_, "k,x,w\n" + "".join(f"{k},{k % 4},b{k}\n" for k in range(13)) + "".join(f"{k},{(k + 1) % 4},bb{k}\n" for k in range(0, 13, 3)))
+        write(pc_, "x,y,z\n" + "".join(f"{x},{x * 10 + j},c{j}\n" for x in range(4) for j in range(3)) + "9,1,never\n")
+        diff("nested many-to-many joins", {"f": pa_, "d1": pb_, "d2": pc_}, [
+            "SELECT d2.z, count(*), sum(f.v), sum(d2.y) FROM f, d1, d2 WHERE f.k = d1.k AND d1.x = d2.x GROUP BY d2.z ORDER BY 1",
+            "SELECT d1.w, d2.y, count(*) FROM f, d1, d2 WHERE f.k = d1.k AND d1.x = d2.x AND d2.y > 11 AND f.v < d2.y % 7 GROUP BY 1, 2 ORDER BY 1, 2",
+            "SELECT count(*) FROM f JOIN d1 ON f.k = d1.k JOIN d2 ON d2.x = d1.x WHERE d2.z <> 'c1'",
+        ])
         p = os.path.join(tmp, "multiline.csv")
         write(p, 'id,txt\n1,"line one\nline two"\n2,simple\n3,"a\r\nb, c"\n')
         diff("quoted newlines", {"t": p}, ["SELECT id, length(txt) AS n FROM t ORDER BY id", "SELECT count(*) FROM t"])
