@@ -1,4 +1,5 @@
 mod codegen;
+mod parquet;
 mod parse;
 mod plan;
 mod schema;
@@ -186,9 +187,10 @@ fn resolve_tables(q: &parse::Query, o: &Opts) -> Result<Vec<schema::Table>, Stri
             t.source.clone()
         };
         if t.kind == "parquet" || path.to_lowercase().ends_with(".parquet") {
-            return Err(format!("{}: Parquet input is not supported; convert it to CSV first", path));
+            out.push(parquet::sniff_parquet(&path, &t.alias, &o.sniff.overrides)?);
+        } else {
+            out.push(schema::sniff(&path, &t.alias, &o.sniff)?);
         }
-        out.push(schema::sniff(&path, &t.alias, &o.sniff)?);
     }
     Ok(out)
 }
@@ -211,6 +213,8 @@ fn find_cc(o: &Opts) -> String {
 }
 
 fn compile_c(src: &str, out: &str, o: &Opts) -> Result<(), String> {
+    let zstd = src.contains("#define PQ_ZSTD 1");
+    let zlib = src.contains("#define PQ_ZLIB 1");
     let cc = find_cc(o);
     let dir = std::env::temp_dir().join(format!("sql2bin-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -222,7 +226,14 @@ fn compile_c(src: &str, out: &str, o: &Opts) -> Result<(), String> {
         cmd.arg("-march=native");
     }
     cmd.args(["-fno-asynchronous-unwind-tables", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-s"]);
-    cmd.arg("-o").arg(out).arg(&cfile).arg("-lm");
+    cmd.arg("-o").arg(out).arg(&cfile);
+    if zstd {
+        cmd.arg("-lzstd");
+    }
+    if zlib {
+        cmd.arg("-lz");
+    }
+    cmd.arg("-lm");
     let r = cmd.output().map_err(|e| format!("cannot run {}: {}", cc, e));
     let _ = std::fs::remove_dir_all(&dir);
     let r = r?;
@@ -250,7 +261,12 @@ fn generate(query: &str, o: &Opts, verbose: bool) -> Result<String, String> {
 fn cmd_schema(args: &[String]) {
     let o = parse_opts(args);
     let path = o.query.clone().unwrap_or_else(|| fail("schema needs a file"));
-    let t = schema::sniff(&path, "t", &o.sniff).unwrap_or_else(|e| fail(&e));
+    let t = if path.to_lowercase().ends_with(".parquet") {
+        parquet::sniff_parquet(&path, "t", &o.sniff.overrides)
+    } else {
+        schema::sniff(&path, "t", &o.sniff)
+    }
+    .unwrap_or_else(|e| fail(&e));
     let d = if t.delim == b'\t' { "\\t".to_string() } else { (t.delim as char).to_string() };
     println!("file: {}\ndelimiter: '{}'\nheader: {}", t.path, d, t.header);
     for c in &t.cols {

@@ -434,7 +434,15 @@ static inline uint64_t hstr(str_t s) {
 static inline uint64_t hi128(i128 x) { return hcomb((uint64_t)x, (uint64_t)((unsigned __int128)x >> 64)); }
 static inline uint64_t hdbl(double x) { if (x == 0) x = 0; uint64_t u; memcpy(&u, &x, 8); return h64(u); }
 
-static inline int str_eq(str_t a, str_t b) { return a.n == b.n && memcmp(a.p, b.p, (size_t)a.n) == 0; }
+static inline int str_eq(str_t a, str_t b) {
+    if (a.n != b.n) return 0;
+    if (a.n <= 16) {
+        for (int64_t i = 0; i < a.n; i++)
+            if (a.p[i] != b.p[i]) return 0;
+        return 1;
+    }
+    return memcmp(a.p, b.p, (size_t)a.n) == 0;
+}
 static inline int str_cmp(str_t a, str_t b) {
     int64_t n = a.n < b.n ? a.n : b.n;
     int c = n ? memcmp(a.p, b.p, (size_t)n) : 0;
@@ -777,3 +785,8 @@ static str_t s_from_dbl(double v) { char b[64]; int n = fmt_dbl(b, v); char *p =
 static str_t s_from_date(int32_t z) { int y, m, d; civil_from_days(z, &y, &m, &d); char *p = arena_alloc(16); int n = sprintf(p, "%04d-%02d-%02d", y, m, d); return (str_t){p, n}; }
 static str_t s_from_bool(int v) { return v ? (str_t){"true", 4} : (str_t){"false", 5}; }
 static str_t s_from_ts(int32_t z) { str_t d = s_from_date(z); char *p = arena_alloc((size_t)d.n + 9); memcpy(p, d.p, (size_t)d.n); memcpy(p + d.n, " 00:00:00", 9); return (str_t){p, d.n + 9}; }
+
+static void overflow(void) { die("numeric overflow in arithmetic"); }
+static inline int64_t ck_mul(int64_t a, int64_t b) { int64_t r; if (__builtin_mul_overflow(a, b, &r)) overflow(); return r; }
+static inline int64_t ck_add(int64_t a, int64_t b) { int64_t r; if (__builtin_add_overflow(a, b, &r)) overflow(); return r; }
+static inline int64_t ck_sub(int64_t a, int64_t b) { int64_t r; if (__builtin_sub_overflow(a, b, &r)) overflow(); return r; }

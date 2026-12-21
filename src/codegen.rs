@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 pub const RUNTIME: &str = include_str!("rt.c");
+pub const RUNTIME_PQ: &str = include_str!("rt_pq.c");
 
 const SCAN_TEMPLATE: &str = r#"
 static @ATTR@ void scan_@N@_@V@(void *cxv, const file_t *f, size_t lo, size_t hi) {
@@ -95,6 +96,7 @@ pub struct Gen<'a> {
     tmp: std::cell::Cell<usize>,
     stage1_keys: Vec<TE>,
     has_distinct: bool,
+    keep: bool,
 }
 
 pub fn cstr(s: &str) -> String {
@@ -300,7 +302,8 @@ impl<'a> Gen<'a> {
         if let Some(d) = &p.distinct_arg {
             stage1_keys.push(d.clone());
         }
-        Gen { p, o: String::new(), parse, store, level_of, tmp: std::cell::Cell::new(0), stage1_keys, has_distinct }
+        let keep = p.tables.iter().any(|t| t.parquet);
+        Gen { p, o: String::new(), parse, store, level_of, tmp: std::cell::Cell::new(0), stage1_keys, has_distinct, keep }
     }
 
     fn fresh(&self) -> usize {
@@ -343,7 +346,13 @@ impl<'a> Gen<'a> {
                     (Ty::Huge, "//") => format!("h_div({}, {})", x, y),
                     (Ty::Huge, "%") => format!("h_mod({}, {})", x, y),
                     (Ty::Dbl, "%") => format!("fmod({}, {})", x, y),
+                    (Ty::Dec(p, _), "*") if *p <= 18 => format!("ck_mul({}, {})", x, y),
                     (Ty::Dec(..), "*") => format!("(({}){} * ({}){})", t.cty(), x, t.cty(), y),
+                    (Ty::Dec(p, _), "+") if *p <= 18 => format!("ck_add({}, {})", x, y),
+                    (Ty::Dec(p, _), "-") if *p <= 18 => format!("ck_sub({}, {})", x, y),
+                    (Ty::Int, "*") => format!("ck_mul({}, {})", x, y),
+                    (Ty::Int, "+") => format!("ck_add({}, {})", x, y),
+                    (Ty::Int, "-") => format!("ck_sub({}, {})", x, y),
                     _ => format!("({} {} {})", x, op, y),
                 }
             }
@@ -468,7 +477,7 @@ impl<'a> Gen<'a> {
                     format!("({}->a{} / (double){}->c{})", g, j, g, j)
                 } else {
                     let grouped = !self.p.keys.is_empty();
-                    let has_sum = self.p.aggs.iter().any(|b| b.kind == AggKind::Sum && b.arg.as_ref().map(|x| x.sig()) == a.arg.as_ref().map(|x| x.sig()));
+                    let has_sum = self.p.aggs.iter().any(|b| (b.kind == AggKind::Sum || b.kind == AggKind::Count) && b.arg.as_ref().map(|x| x.sig()) == a.arg.as_ref().map(|x| x.sig()));
                     let f = match at {
                         Ty::Dec(..) if has_sum => "avg_dd",
                         Ty::Dec(..) => "avg_ld",
@@ -533,15 +542,32 @@ impl<'a> Gen<'a> {
     }
 
     pub fn generate(mut self, with_runtime: bool) -> String {
+        let p = self.p;
         if with_runtime {
+            if self.keep {
+                let zstd = p.tables.iter().any(|t| t.codecs.contains(&6));
+                let zlib = p.tables.iter().any(|t| t.codecs.contains(&2));
+                let _ = writeln!(self.o, "#define PQ_ZSTD {}\n#define PQ_ZLIB {}", zstd as i32, zlib as i32);
+            }
             self.o.push_str(RUNTIME);
             self.o.push('\n');
+            if self.keep {
+                self.o.push_str(RUNTIME_PQ);
+                self.o.push('\n');
+            }
         }
-        let p = self.p;
         for (i, t) in p.tables.iter().enumerate() {
+            if t.parquet {
+                let l = format!("static pq_t PQ{} = {{{{{}, {}, 0, 0, NULL, 0, 0}}, 0, 0, NULL, NULL}};", i, cstr(&t.path), cstr(&t.header_line));
+                self.line(&l);
+                continue;
+            }
             let hdr = if t.header { cstr(&t.header_line) } else { "NULL".into() };
             let l = format!("static file_t F{} = {{{}, {}, {}, {}, NULL, 0, 0}};", i, cstr(&t.path), hdr, t.delim as i32, t.header as i32);
             self.line(&l);
+        }
+        if self.keep {
+            self.line("static inline str_t str_keep(str_t s) { char *p = arena_alloc((size_t)s.n + 1); memcpy(p, s.p, (size_t)s.n); return (str_t){p, s.n}; }");
         }
         self.line("");
         for (li, l) in p.levels.iter().enumerate() {
@@ -662,7 +688,7 @@ impl<'a> Gen<'a> {
         let params: Vec<String> = keys.iter().enumerate().map(|(i, k)| format!("{} k{}", k.ty().cty(), i)).collect();
         let eqs: Vec<String> = keys.iter().enumerate().map(|(i, k)| eq_c(k.ty(), &format!("e->k{}", i), &format!("k{}", i))).collect();
         let eqs2: Vec<String> = keys.iter().enumerate().map(|(i, k)| eq_c(k.ty(), &format!("e->k{}", i), &format!("s->k{}", i))).collect();
-        let sets: Vec<String> = (0..keys.len()).map(|i| format!("e->k{} = k{};", i, i)).collect();
+        let sets: Vec<String> = keys.iter().enumerate().map(|(i, k)| format!("e->k{} = {};", i, self.keep_c(k.ty(), &format!("k{}", i)))).collect();
         let code = format!(
             r#"static void {pre}_init({ht} *t, size_t cap) {{
     size_t sz = 16;
@@ -810,12 +836,32 @@ static inline void r_heap(Ctx *cx, const R *r, size_t k) {
     fn emit_parse(&self, t: usize, c: usize, ind: &str, out: &mut String) {
         let slot = self.parse[t].iter().position(|&x| x == c).unwrap();
         let col = &self.p.tables[t].cols[c];
+        if self.p.tables[t].parquet {
+            let _ = writeln!(out, "{}const {} v{} = ((const {} *)cols[{}])[i];", ind, col.ty.cty(), c, col.ty.cty(), slot);
+            return;
+        }
         let _ = writeln!(out, "{}const {} v{} = {};", ind, col.ty.cty(), c, parse_c(col.ty, slot, &col.name));
+    }
+
+    fn row_params(&self, t: usize) -> &'static str {
+        if self.p.tables[t].parquet {
+            "Ctx *cx, void *const *cols, size_t i"
+        } else {
+            "Ctx *cx, const char **fs, const char **fe"
+        }
+    }
+
+    fn keep_c(&self, t: Ty, x: &str) -> String {
+        if self.keep && t == Ty::Str {
+            format!("str_keep({})", x)
+        } else {
+            x.to_string()
+        }
     }
 
     fn gen_build_row(&mut self, li: usize, t: usize) {
         let p = self.p;
-        let mut s = format!("static inline __attribute__((always_inline)) void row_{}(Ctx *cx, const char **fs, const char **fe) {{\n", t);
+        let mut s = format!("static inline __attribute__((always_inline)) void row_{}({}) {{\n", t, self.row_params(t));
         let mut parsed = BTreeSet::new();
         let colf = |_t: usize, c: usize| format!("v{}", c);
         for f in &p.filters[t] {
@@ -835,11 +881,11 @@ static inline void r_heap(Ctx *cx, const R *r, size_t k) {
         }
         let _ = writeln!(s, "    B{} b;", li);
         for &c in &self.store[t] {
-            let _ = writeln!(s, "    b.c{} = v{};", c, c);
+            let _ = writeln!(s, "    b.c{} = {};", c, self.keep_c(p.tables[t].cols[c].ty, &format!("v{}", c)));
         }
         let mut hk = Vec::new();
         for (k, e) in p.levels[li].build_keys.iter().enumerate() {
-            let _ = writeln!(s, "    b.k{} = {};", k, self.ce(e, &colf, "g"));
+            let _ = writeln!(s, "    b.k{} = {};", k, self.keep_c(e.ty(), &self.ce(e, &colf, "g")));
             hk.push((e.ty(), format!("b.k{}", k)));
         }
         let _ = writeln!(s, "    b.h = {};", self.key_hash(&hk));
@@ -889,6 +935,19 @@ static void build_index_{li}(Ctx *cxs) {{
 
     fn gen_scanner(&mut self, t: usize) {
         let tab = &self.p.tables[t];
+        if tab.parquet {
+            let ent: Vec<String> = self.parse[t].iter().map(|&c| {
+                let pc = &tab.pq[c];
+                format!("{{{}, {}, {}, {}}}", c, pc.kind, pc.maxdef, pc.type_len)
+            }).collect();
+            let _ = write!(
+                self.o,
+                "static const pq_col_t PQC{t}[] = {{{}}};\nstatic void scan_{t}(void *cxv, void *const *cols, size_t n) {{\n    Ctx *cx = cxv;\n    for (size_t i = 0; i < n; i++) row_{t}(cx, cols, i);\n}}\n",
+                if ent.is_empty() { "{0, 0, 0, 0}".to_string() } else { ent.join(", ") },
+                t = t
+            );
+            return;
+        }
         let ncols = tab.cols.len();
         let parse = &self.parse[t];
         let maxc = parse.iter().copied().max().unwrap_or(0);
@@ -937,7 +996,7 @@ static void build_index_{li}(Ctx *cxs) {{
     fn gen_probe_row(&mut self) {
         let p = self.p;
         let pt = p.probe;
-        let mut s = format!("static inline __attribute__((always_inline)) void row_{}(Ctx *cx, const char **fs, const char **fe) {{\n", pt);
+        let mut s = format!("static inline __attribute__((always_inline)) void row_{}({}) {{\n", pt, self.row_params(pt));
         let level_of = self.level_of.clone();
         let colf = move |t: usize, c: usize| -> String {
             if t == pt {
@@ -1009,18 +1068,18 @@ static void build_index_{li}(Ctx *cxs) {{
                     AggKind::Min | AggKind::Max => {
                         let t = a.arg.as_ref().unwrap().ty();
                         let c = if a.kind == AggKind::Min { lt_c(t, "_x", &format!("g->a{}", j)) } else { lt_c(t, &format!("g->a{}", j), "_x") };
-                        let _ = writeln!(s, "{}{{ const {} _x = {}; if (isnew || {}) g->a{} = _x; }}", ind, t.cty(), arg.unwrap(), c, j);
+                        let _ = writeln!(s, "{}{{ const {} _x = {}; if (isnew || {}) g->a{} = {}; }}", ind, t.cty(), arg.unwrap(), c, j, self.keep_c(t, "_x"));
                     }
                 }
             }
         } else {
             let _ = writeln!(s, "{}R r;", ind);
             for (i, (_, o)) in p.outputs.iter().enumerate() {
-                let _ = writeln!(s, "{}r.o{} = {};", ind, i, self.ce(o, &colf, "g"));
+                let _ = writeln!(s, "{}r.o{} = {};", ind, i, self.keep_c(o.ty(), &self.ce(o, &colf, "g")));
             }
             for (k, (o, _)) in p.order.iter().enumerate() {
                 if let OrdKey::Expr(e) = o {
-                    let _ = writeln!(s, "{}r.s{} = {};", ind, k, self.ce(e, &colf, "g"));
+                    let _ = writeln!(s, "{}r.s{} = {};", ind, k, self.keep_c(e.ty(), &self.ce(e, &colf, "g")));
                 }
             }
             if p.outputs.is_empty() {
@@ -1252,13 +1311,26 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
         self.o.push_str(&s);
     }
 
+    fn scan_call(&self, t: usize) -> String {
+        let tab = &self.p.tables[t];
+        if tab.parquet {
+            format!("pq_scan(&PQ{t}, PQC{t}, {}, scan_{t}, cxs, sizeof(Ctx));", self.parse[t].len(), t = t)
+        } else {
+            format!("scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx), {});", tab.multiline as i32, t = t)
+        }
+    }
+
     fn gen_main(&mut self) {
         let p = self.p;
         let n = p.tables.len();
-        let files: Vec<String> = (0..n).map(|i| format!("&F{}", i)).collect();
+        let files: Vec<String> = (0..n).map(|i| if p.tables[i].parquet { format!("&PQ{}.f", i) } else { format!("&F{}", i) }).collect();
         let mut s = format!("int main(int argc, char **argv) {{\n    file_t *files[] = {{{}}};\n    rt_init(argc, argv, files, {});\n", files.join(", "), n);
         for i in 0..n {
-            let _ = writeln!(s, "    file_open(&F{});", i);
+            if p.tables[i].parquet {
+                let _ = writeln!(s, "    pq_open(&PQ{});", i);
+            } else {
+                let _ = writeln!(s, "    file_open(&F{});", i);
+            }
         }
         s.push_str("    Ctx *cxs = xcalloc((size_t)g_nthreads, sizeof(Ctx));\n");
         if p.is_agg && !self.stage1_keys.is_empty() {
@@ -1266,9 +1338,9 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
         }
         s.push_str("    phase(\"open\");\n");
         for (li, l) in p.levels.iter().enumerate() {
-            let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx), {m});\n    build_index_{li}(cxs);\n    phase(\"build {name}\");", t = l.table, li = li, name = p.tables[l.table].alias, m = p.tables[l.table].multiline as i32);
+            let _ = writeln!(s, "    {}\n    build_index_{li}(cxs);\n    phase(\"build {name}\");", self.scan_call(l.table), li = li, name = p.tables[l.table].alias);
         }
-        let _ = writeln!(s, "    scan_file(&F{t}, scan_{t}, cxs, sizeof(Ctx), {m});\n    phase(\"scan {name}\");", t = p.probe, name = p.tables[p.probe].alias, m = p.tables[p.probe].multiline as i32);
+        let _ = writeln!(s, "    {}\n    phase(\"scan {name}\");", self.scan_call(p.probe), name = p.tables[p.probe].alias);
         s.push_str("    finish(cxs);\n    phase(\"done\");\n    return 0;\n}\n");
         self.o.push_str(&s);
     }
@@ -1290,6 +1362,27 @@ fn like_c(x: &str, pat: &str) -> String {
             (true, false) => format!("str_suffix({}, {})", x, lit(inner)),
             (true, true) => format!("str_contains({}, {})", x, lit(inner)),
         };
+    }
+    if !has_us {
+        let segs: Vec<&str> = pat.split('%').collect();
+        let mut c = format!("({{ str_t _l = {}; const char *_p = _l.p, *_e = _l.p + _l.n; int _ok = 1;", x);
+        let last = segs.len() - 1;
+        for (i, sg) in segs.iter().enumerate() {
+            if sg.is_empty() {
+                continue;
+            }
+            let n = sg.len();
+            let lit = cstr(sg);
+            if i == 0 {
+                let _ = write!(c, " if (_ok && _e - _p >= {n} && memcmp(_p, {lit}, {n}) == 0) _p += {n}; else _ok = 0;");
+            } else if i == last {
+                let _ = write!(c, " if (!(_ok && _e - _p >= {n} && memcmp(_e - {n}, {lit}, {n}) == 0)) _ok = 0;");
+            } else {
+                let _ = write!(c, " if (_ok) {{ const char *_f = memmem(_p, (size_t)(_e - _p), {lit}, {n}); if (_f) _p = _f + {n}; else _ok = 0; }}");
+            }
+        }
+        c.push_str(" _ok; })");
+        return c;
     }
     format!("like_match({}, {})", x, lit(pat))
 }

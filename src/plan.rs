@@ -363,6 +363,9 @@ impl<'a> Binder<'a> {
                     if found.is_some() {
                         return Err(format!("column {} is ambiguous", n));
                     }
+                    if !c.ok {
+                        return Err(format!("column {} has a parquet type that is not supported", c.name));
+                    }
                     found = Some((ti, ci));
                 }
             }
@@ -913,18 +916,29 @@ pub fn arith(op: &str, a: TE, b: TE) -> Result<TE, String> {
         let (p2, s2) = dec_ps(db.ty());
         match op {
             "+" | "-" => {
-                let s = s1.max(s2);
-                let p = ((p1 - s1).max(p2 - s2) as u32 + s as u32 + 1).min(38) as u8;
-                let t = Ty::Dec(p, s);
+                let ms = s1.max(s2) as u32;
+                let mw = p1.max(p2) as u32;
+                let mwos = (p1 - s1).max(p2 - s2) as u32;
+                let mut req = (ms + mwos).max(mw) + 1;
+                if req > 18 && mw <= 18 {
+                    req = 18;
+                }
+                let p = req.min(38).max(ms) as u8;
+                let t = Ty::Dec(p, ms as u8);
                 return Ok(TE::Arith(op.into(), Box::new(cast(da, t)?), Box::new(cast(db, t)?), t));
             }
             "*" => {
-                let s = s1 as u32 + s2 as u32;
-                if s > 38 {
+                let rs = s1 as u32 + s2 as u32;
+                if rs > 38 {
                     return Err("decimal scale overflow in multiplication".into());
                 }
-                let p = (p1 as u32 + p2 as u32).min(38).max(s) as u8;
-                return Ok(TE::Arith("*".into(), Box::new(da), Box::new(db), Ty::Dec(p, s as u8)));
+                let mw = p1.max(p2) as u32;
+                let mut rw = p1 as u32 + p2 as u32;
+                if rw > 18 && mw <= 18 && rs < 18 {
+                    rw = 18;
+                }
+                let p = rw.min(38).max(rs) as u8;
+                return Ok(TE::Arith("*".into(), Box::new(da), Box::new(db), Ty::Dec(p, rs as u8)));
             }
             _ => return Err(format!("operator {} is not supported for decimals", op)),
         }
@@ -944,8 +958,8 @@ fn as_dec(e: TE) -> Result<TE, String> {
     match e.ty() {
         Ty::Dec(..) => Ok(e),
         Ty::Int => {
-            let d = int_digits(Ty::Int, &e).max(1);
-            cast(e, Ty::Dec(d, 0))
+            let small = matches!(&e, TE::Lit(Lv::I(v), _) if *v >= i32::MIN as i128 && *v <= i32::MAX as i128);
+            cast(e, Ty::Dec(if small { 10 } else { 19 }, 0))
         }
         Ty::Huge => cast(e, Ty::Dec(38, 0)),
         t => Err(format!("cannot use {} as decimal", t.name())),

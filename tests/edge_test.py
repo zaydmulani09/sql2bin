@@ -48,6 +48,67 @@ def run(args, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, cwd=cwd)
 
 
+def parquet_tests(tmp):
+    import datetime as dt
+    import decimal as dec
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    r = random.Random(3)
+    n = 50000
+    schema = pa.schema([
+        pa.field("i32", pa.int32(), nullable=False),
+        pa.field("i64", pa.int64()),
+        pa.field("f32", pa.float32()),
+        pa.field("f64", pa.float64()),
+        pa.field("b", pa.bool_()),
+        pa.field("s", pa.string()),
+        pa.field("d", pa.date32()),
+        pa.field("m", pa.decimal128(9, 2)),
+        pa.field("big", pa.decimal128(18, 4)),
+    ])
+    cols = {
+        "i32": [r.randint(-1000, 1000) for _ in range(n)],
+        "i64": [r.randint(-10**15, 10**15) for _ in range(n)],
+        "f32": [r.randint(-1000, 1000) / 8 for _ in range(n)],
+        "f64": [r.random() * 1000 for _ in range(n)],
+        "b": [r.random() < 0.3 for _ in range(n)],
+        "s": [r.choice(["alpha", "beta", "gamma, delta", 'q"t', "ünï"]) + str(r.randint(0, 20)) for _ in range(n)],
+        "d": [dt.date(1990, 1, 1) + dt.timedelta(days=r.randint(0, 12000)) for _ in range(n)],
+        "m": [dec.Decimal(r.randint(-9999999, 9999999)).scaleb(-2) for _ in range(n)],
+        "big": [dec.Decimal(r.randint(-10**14, 10**14)).scaleb(-4) for _ in range(n)],
+    }
+    table = pa.table(cols, schema=schema)
+    queries = [
+        "SELECT s, count(*), sum(i32), sum(i64), min(d), max(d), sum(m), sum(big), max(f32), sum(CASE WHEN b THEN 1 ELSE 0 END) FROM t GROUP BY s ORDER BY s",
+        "SELECT year(d) AS y, avg(m), min(s), max(s) FROM t WHERE i32 > 0 AND s LIKE 'g%' GROUP BY y ORDER BY y",
+        "SELECT i32, i64, s, d, m FROM t WHERE b ORDER BY i64 DESC LIMIT 10",
+        "SELECT count(*), count(DISTINCT s), sum(f32) FROM t",
+    ]
+    variants = [
+        dict(compression="snappy", use_dictionary=True, data_page_version="1.0"),
+        dict(compression="zstd", use_dictionary=False, data_page_version="2.0"),
+        dict(compression="gzip", use_dictionary=True, data_page_version="2.0"),
+        dict(compression="none", use_dictionary=["s", "d"], data_page_version="1.0", row_group_size=7000),
+    ]
+    for i, v in enumerate(variants):
+        p = os.path.join(tmp, f"pa{i}.parquet")
+        pq.write_table(table, p, **v)
+        diff(f"pyarrow parquet {v}", {"t": p}, queries)
+    p = os.path.join(tmp, "nulls.parquet")
+    pq.write_table(pa.table({"a": [1, None, 3]}), p)
+    out = run([S2B, "run", f"SELECT sum(a) FROM '{p}'"])
+    check("parquet null error", out.returncode != 0 and "NULL" in out.stderr, out.stderr)
+    p2 = os.path.join(tmp, "other.parquet")
+    pq.write_table(pa.table({"x": [1, 2]}), p2)
+    exe = os.path.join(tmp, "qpq")
+    pa0 = os.path.join(tmp, "pa0.parquet")
+    run([S2B, f"SELECT count(*) FROM '{pa0}'", "-o", exe])
+    out = run([exe, p2])
+    check("parquet schema mismatch", out.returncode != 0 and "schema" in out.stderr, out.stderr)
+    out = run([exe, os.path.join(tmp, "pa3.parquet")])
+    check("parquet other file same schema", out.stdout.strip().endswith(str(n)), out.stdout + out.stderr)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="sql2bin-edge-")
     try:
@@ -152,6 +213,7 @@ def main():
         check("gcc portable build", out.returncode == 0, out.stderr)
         out = run([exe])
         check("gcc portable output", out.stdout == ref, out.stderr)
+        parquet_tests(tmp)
     finally:
         shutil.rmtree(tmp)
     print(f"edge tests: {passed} passed, {len(failures)} failed")

@@ -1,0 +1,19 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gcc libzstd-dev zlib1g-dev
+          python3 -m pip install --user duckdb pyarrow
+      - name: Build
+        run: cargo build --release
+      - name: Differential tests against DuckDB
+        run: tests/run_tests.sh 0.01 250

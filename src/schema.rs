@@ -74,6 +74,7 @@ impl Ty {
 pub struct Column {
     pub name: String,
     pub ty: Ty,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +87,9 @@ pub struct Table {
     pub cols: Vec<Column>,
     pub size: u64,
     pub multiline: bool,
+    pub parquet: bool,
+    pub pq: Vec<crate::parquet::PqCol>,
+    pub codecs: Vec<i32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -446,7 +450,7 @@ pub fn sniff(path: &str, alias: &str, opts: &SniffOpts) -> Result<Table, String>
         } else {
             format!("column{}", c)
         };
-        cols.push(Column { name, ty: types[c] });
+        cols.push(Column { name, ty: types[c], ok: true });
     }
     for (n, t) in &opts.overrides {
         for c in cols.iter_mut() {
@@ -457,7 +461,7 @@ pub fn sniff(path: &str, alias: &str, opts: &SniffOpts) -> Result<Table, String>
     }
     let header_line = if header { String::from_utf8_lossy(lines[0]).into_owned() } else { String::new() };
     let multiline = has_quoted_newline(&head);
-    Ok(Table { path: path.to_string(), alias: alias.to_string(), delim, header, header_line, cols, size, multiline })
+    Ok(Table { path: path.to_string(), alias: alias.to_string(), delim, header, header_line, cols, size, multiline, parquet: false, pq: Vec::new(), codecs: Vec::new() })
 }
 
 fn compatible(v: Ty, col: Ty) -> bool {

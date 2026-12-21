@@ -37,6 +37,9 @@ class Env:
         self.con = duckdb.connect()
         self.con.execute(f"SET threads={threads}")
         for name, path in tables.items():
+            if path.endswith(".parquet"):
+                self.con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet('{path}')")
+                continue
             cols, delim = schema_of(path)
             spec = "{" + ", ".join(f"'{n}': '{t}'" for n, t in cols) + "}"
             d = delim.replace("'", "''")
@@ -167,14 +170,24 @@ def load_sql(path):
     return out
 
 
-def tpch_tables(d):
-    return {n: os.path.join(d, n + ".csv") for n in ["lineitem", "orders", "customer", "supplier", "nation", "region", "part"] if os.path.exists(os.path.join(d, n + ".csv"))}
+def tpch_tables(d, ext="csv"):
+    return {n: os.path.join(d, n + "." + ext) for n in ["lineitem", "orders", "customer", "supplier", "nation", "region", "part"] if os.path.exists(os.path.join(d, n + "." + ext))}
+
+
+def to_parquet(d, codec="snappy", row_group_size=122880):
+    env = Env(tpch_tables(d))
+    for n in tpch_tables(d):
+        out = os.path.join(d, n + ".parquet")
+        env.con.execute(f"COPY (SELECT * FROM {n}) TO '{out}' (FORMAT parquet, COMPRESSION {codec}, ROW_GROUP_SIZE {row_group_size})")
 
 
 if __name__ == "__main__":
     data = sys.argv[1]
     files = sys.argv[2:]
-    env = Env(tpch_tables(data))
+    ext = os.environ.get("TABLE_EXT", "csv")
+    if ext == "parquet":
+        to_parquet(data, os.environ.get("PQ_CODEC", "snappy"), int(os.environ.get("PQ_RG", "122880")))
+    env = Env(tpch_tables(data, ext))
     total = {"exact": 0, "close": 0, "fail": 0}
     for f in files:
         st, fails = run_queries(env, load_sql(f), verbose=True)
