@@ -267,8 +267,12 @@ fn cmd_schema(args: &[String]) {
         schema::sniff(&path, "t", &o.sniff)
     }
     .unwrap_or_else(|e| fail(&e));
-    let d = if t.delim == b'\t' { "\\t".to_string() } else { (t.delim as char).to_string() };
-    println!("file: {}\ndelimiter: '{}'\nheader: {}", t.path, d, t.header);
+    if t.parquet {
+        println!("file: {}\nformat: parquet", t.path);
+    } else {
+        let d = if t.delim == b'\t' { "\\t".to_string() } else { (t.delim as char).to_string() };
+        println!("file: {}\ndelimiter: '{}'\nheader: {}", t.path, d, t.header);
+    }
     for c in &t.cols {
         println!("  {:<24} {}", c.name, c.ty.name());
     }

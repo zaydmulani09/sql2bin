@@ -10,7 +10,7 @@ import duckdb
 data = sys.argv[1]
 qfile = sys.argv[2]
 which = [int(x) for x in sys.argv[3:]] or None
-tables = d.tpch_tables(data)
+tables = d.tpch_tables(data, os.environ.get("TABLE_EXT", "csv"))
 env = d.Env(tables)
 qs = d.load_sql(qfile)
 work = "/tmp/s2b-quick"
