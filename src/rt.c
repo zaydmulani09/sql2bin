@@ -617,7 +617,7 @@ static __attribute__((cold)) void out_bool(int v) { if (v) ob_put("true", 4); el
 static __attribute__((cold)) void out_str(str_t s) {
     if (g_format == 1) { ob_put(s.p, (size_t)s.n); return; }
     int q = s.n == 0;
-    for (int64_t i = 0; i < s.n && !q; i++) { char c = s.p[i]; if (c == ',' || c == '"' || c == '\n' || c == '\r') q = 1; }
+    for (int64_t i = 0; i < s.n && !q; i++) { char c = s.p[i]; if (c == ',' || c == '"' || c == '\n' || c == '\r' || c == '#') q = 1; }
     if (!q) { ob_put(s.p, (size_t)s.n); return; }
     ob_ch('"');
     for (int64_t i = 0; i < s.n; i++) { if (s.p[i] == '"') ob_ch('"'); ob_ch(s.p[i]); }

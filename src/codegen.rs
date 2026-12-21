@@ -605,7 +605,7 @@ impl<'a> Gen<'a> {
         }
         if p.is_agg {
             if !self.stage1_keys.is_empty() {
-                self.line("typedef struct { G *e; size_t n, cap; uint32_t *idx; size_t mask; } HT;");
+                self.line("typedef struct { G *e; size_t n, cap; uint32_t *idx; size_t mask; size_t lim; int spilled; G *pb[64]; size_t pn[64], pc[64]; } HT;");
             }
             if self.has_distinct && !p.keys.is_empty() {
                 self.line("typedef struct { G2 *e; size_t n, cap; uint32_t *idx; size_t mask; } HT2;");
@@ -719,8 +719,8 @@ static inline size_t {pre}_slot({ht} *t, uint64_t h) {{
     t->idx[i] = (uint32_t)(t->n + 1);
     return t->n++;
 }}
-static inline __attribute__((always_inline)) {g} *{pre}_get({ht} *t, uint64_t h, {params}, int *isnew) {{
-    size_t i = h & t->mask;
+{spill}static inline __attribute__((always_inline)) {g} *{pre}_get({ht} *t, uint64_t h, {params}, int *isnew) {{
+    {spillcheck}size_t i = h & t->mask;
     for (;;) {{
         uint32_t x = t->idx[i];
         if (!x) break;
@@ -758,6 +758,12 @@ static {g} *{pre}_find({ht} *t, const {g} *s, int *isnew) {{
             eqs = eqs.join(" && "),
             eqs2 = eqs2.join(" && "),
             sets = sets.join(" "),
+            spill = if g == "G" {
+                format!("static __attribute__((noinline)) void {pre}_spill({ht} *t) {{\n    for (size_t i = 0; i < t->n; i++) {{\n        int q = (int)(t->e[i].h >> 58);\n        if (t->pn[q] == t->pc[q]) {{ t->pc[q] = t->pc[q] ? t->pc[q] * 2 : 1024; t->pb[q] = xrealloc(t->pb[q], t->pc[q] * sizeof({g})); }}\n        t->pb[q][t->pn[q]++] = t->e[i];\n    }}\n    memset(t->idx, 0, (t->mask + 1) * sizeof(uint32_t));\n    t->n = 0;\n    t->spilled = 1;\n}}\n", pre = pre, ht = ht, g = g)
+            } else {
+                String::new()
+            },
+            spillcheck = if g == "G" { format!("if (__builtin_expect(t->lim && t->n >= t->lim, 0)) {}_spill(t);\n    ", pre) } else { String::new() },
         );
         self.o.push_str(&code);
     }
@@ -1149,54 +1155,59 @@ static void build_index_{li}(Ctx *cxs) {{
         if !self.stage1_keys.is_empty() {
             s.push_str(
                 r#"#define NPART 64
-static struct { Ctx *cxs; uint32_t cnt[256 * NPART]; uint32_t *lst[256]; HT parts[NPART]; size_t next; int lg; } mj;
-static inline int part_of(uint64_t h) { return mj.lg ? (int)(h >> (64 - mj.lg)) : 0; }
-static void mj_count(void *v, int tid) {
+static struct { Ctx *cxs; HT parts[NPART]; size_t next; } mj;
+static void mj_flush(void *v, int tid) {
     (void)v;
     HT *t = &mj.cxs[tid].ht;
-    uint32_t *cnt = &mj.cnt[tid * NPART];
-    for (size_t i = 0; i < t->n; i++) cnt[part_of(t->e[i].h)]++;
-    uint32_t off[NPART], s = 0;
-    for (int q = 0; q < NPART; q++) { off[q] = s; s += cnt[q]; }
-    uint32_t *l = xmalloc(t->n * sizeof(uint32_t) + 4);
-    for (size_t i = 0; i < t->n; i++) l[off[part_of(t->e[i].h)]++] = (uint32_t)i;
-    mj.lst[tid] = l;
+    if (t->n) ht_spill(t);
 }
 static void mj_merge(void *v, int tid) {
     (void)v;
     (void)tid;
-    int np = 1 << mj.lg;
     for (;;) {
         size_t q = __atomic_fetch_add(&mj.next, 1, __ATOMIC_RELAXED);
-        if (q >= (size_t)np) break;
+        if (q >= NPART) break;
         size_t tot = 0;
-        for (int t = 0; t < g_nthreads; t++) tot += mj.cnt[t * NPART + q];
+        for (int t = 0; t < g_nthreads; t++) tot += mj.cxs[t].ht.pn[q];
         HT *d = &mj.parts[q];
         ht_init(d, tot);
         for (int t = 0; t < g_nthreads; t++) {
-            size_t st = 0;
-            for (size_t r = 0; r < q; r++) st += mj.cnt[t * NPART + r];
-            size_t c = mj.cnt[t * NPART + q];
-            const G *src = mj.cxs[t].ht.e;
+            const G *src = mj.cxs[t].ht.pb[q];
+            size_t c = mj.cxs[t].ht.pn[q];
             for (size_t i = 0; i < c; i++) {
-                const G *e = &src[mj.lst[t][st + i]];
+                const G *e = &src[i];
                 int isnew;
                 G *x = ht_find(d, e, &isnew);
                 if (isnew) *x = *e;
                 else g_merge(x, e);
             }
+            free(mj.cxs[t].ht.pb[q]);
         }
     }
 }
 static G **merge_groups(Ctx *cxs, size_t *nout) {
-    size_t tot = 0;
-    for (int t = 0; t < g_nthreads; t++) tot += cxs[t].ht.n;
+    size_t tot = 0, np = NPART;
+    int spilled = 0;
+    for (int t = 0; t < g_nthreads; t++) { tot += cxs[t].ht.n; spilled |= cxs[t].ht.spilled; }
     mj.cxs = cxs;
-    mj.lg = (g_nthreads > 1 && tot > 20000) ? 6 : 0;
     mj.next = 0;
-    run_threads(mj_count, NULL);
-    run_threads(mj_merge, NULL);
-    size_t n = 0, np = (size_t)1 << mj.lg;
+    if (!spilled && (tot <= 50000 || g_nthreads == 1)) {
+        np = 1;
+        HT *d = &mj.parts[0];
+        ht_init(d, tot);
+        for (int t = 0; t < g_nthreads; t++)
+            for (size_t i = 0; i < cxs[t].ht.n; i++) {
+                const G *e = &cxs[t].ht.e[i];
+                int isnew;
+                G *x = ht_find(d, e, &isnew);
+                if (isnew) *x = *e;
+                else g_merge(x, e);
+            }
+    } else {
+        run_threads(mj_flush, NULL);
+        run_threads(mj_merge, NULL);
+    }
+    size_t n = 0;
     for (size_t q = 0; q < np; q++) n += mj.parts[q].n;
     G **rows = xmalloc(n * sizeof(G *) + 8);
     size_t k = 0;
@@ -1354,7 +1365,7 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
         }
         s.push_str("    Ctx *cxs = xcalloc((size_t)g_nthreads, sizeof(Ctx));\n");
         if p.is_agg && !self.stage1_keys.is_empty() {
-            s.push_str("    for (int t = 0; t < g_nthreads; t++) ht_init(&cxs[t].ht, 1024);\n");
+            s.push_str("    size_t lim = ((size_t)8 << 20) / sizeof(G);\n    if (lim < 16384) lim = 16384;\n    if (lim > 262144) lim = 262144;\n    if (getenv(\"SQL2BIN_HTLIM\")) lim = (size_t)atol(getenv(\"SQL2BIN_HTLIM\"));\n    for (int t = 0; t < g_nthreads; t++) { ht_init(&cxs[t].ht, lim); cxs[t].ht.lim = lim; }\n");
         }
         s.push_str("    phase(\"open\");\n");
         for (li, l) in p.levels.iter().enumerate() {
