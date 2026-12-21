@@ -1188,7 +1188,7 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
 "#,
             );
         }
-        let mut cmp = format!("static int g_qcmp(const void *pa, const void *pb) {{\n    const {fg} *a = *(const {fg} *const *)pa, *b = *(const {fg} *const *)pb;\n    int c;\n", fg = fg);
+        let mut cmp = format!("static __attribute__((cold)) int g_qcmp(const void *pa, const void *pb) {{\n    const {fg} *a = *(const {fg} *const *)pa, *b = *(const {fg} *const *)pb;\n    int c;\n", fg = fg);
         let nocol = |_t: usize, _c: usize| -> String { "0".into() };
         for (o, desc) in &p.order {
             let e = match o {
@@ -1201,7 +1201,7 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
         }
         cmp.push_str("    return 0;\n}\n");
         s.push_str(&cmp);
-        let _ = writeln!(s, "static void print_row(const {} *g, int isnull) {{\n    (void)isnull;", fg);
+        let _ = writeln!(s, "static __attribute__((cold)) void print_row(const {} *g, int isnull) {{\n    (void)isnull;", fg);
         for (i, (_, e)) in p.outputs.iter().enumerate() {
             let v = self.ce(e, &nocol, "g");
             let _ = writeln!(s, "    out_sep({});", i);
@@ -1212,7 +1212,7 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
             }
         }
         s.push_str("    out_eol();\n}\n");
-        s.push_str("static void finish(Ctx *cxs) {\n");
+        s.push_str("static __attribute__((cold)) void finish(Ctx *cxs) {\n");
         let lim = match p.limit {
             Some(l) => format!("{}", l),
             None => "(size_t)-1".into(),
@@ -1295,7 +1295,7 @@ static G **merge_groups(Ctx *cxs, size_t *nout) {
     fn gen_proj_finish(&mut self) {
         let p = self.p;
         self.out_header();
-        let mut s = String::from("static void finish(Ctx *cxs) {\n    size_t n = 0;\n    for (int t = 0; t < g_nthreads; t++) n += cxs[t].rn;\n    R *rows = xmalloc(n * sizeof(R) + 8);\n    size_t k = 0;\n    for (int t = 0; t < g_nthreads; t++) { if (cxs[t].rn) memcpy(rows + k, cxs[t].rv, cxs[t].rn * sizeof(R)); k += cxs[t].rn; }\n    phase(\"merge\");\n");
+        let mut s = String::from("static __attribute__((cold)) void finish(Ctx *cxs) {\n    size_t n = 0;\n    for (int t = 0; t < g_nthreads; t++) n += cxs[t].rn;\n    R *rows = xmalloc(n * sizeof(R) + 8);\n    size_t k = 0;\n    for (int t = 0; t < g_nthreads; t++) { if (cxs[t].rn) memcpy(rows + k, cxs[t].rv, cxs[t].rn * sizeof(R)); k += cxs[t].rn; }\n    phase(\"merge\");\n");
         if !p.order.is_empty() {
             s.push_str("    qsort(rows, n, sizeof(R), r_qcmp);\n    phase(\"sort\");\n");
         }

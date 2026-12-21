@@ -14,6 +14,7 @@
 #include <time.h>
 #if defined(__x86_64__) && !defined(SQL2BIN_SWAR)
 #include <immintrin.h>
+#include <cpuid.h>
 #define HAVE_X86 1
 #else
 #define HAVE_X86 0
@@ -32,7 +33,7 @@ static size_t g_emitted;
 
 static double now_sec(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
 
-static void die(const char *fmt, ...) {
+static __attribute__((cold)) void die(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     fflush(stdout);
@@ -43,7 +44,7 @@ static void die(const char *fmt, ...) {
     exit(1);
 }
 
-static void phase(const char *name) {
+static __attribute__((cold)) void phase(const char *name) {
     if (g_timing) fprintf(stderr, "%-12s %8.3f ms\n", name, (now_sec() - g_t0) * 1000.0);
 }
 
@@ -75,7 +76,7 @@ typedef struct {
     size_t start;
 } file_t;
 
-static void file_open(file_t *f) {
+static __attribute__((cold)) void file_open(file_t *f) {
     int fd = open(f->path, O_RDONLY);
     if (fd < 0) die("cannot open %s", f->path);
     struct stat st;
@@ -214,7 +215,7 @@ __attribute__((always_inline)) static inline void mask_swar(const char *p, char 
     *d = rd; *n = rn; *q = rq;
 }
 
-static void bad_value(const char *what, const char *col, const char *s, const char *e) {
+static __attribute__((cold)) void bad_value(const char *what, const char *col, const char *s, const char *e) {
     int len = (int)(e - s);
     if (len == 0) die("empty value in column %s (NULL values are not supported)", col);
     die("cannot parse %s value '%.*s' in column %s", what, len > 60 ? 60 : len, s, col);
@@ -277,7 +278,7 @@ static inline int64_t p_dec(const char *s, const char *e, int scale, int maxdig,
 
 static const double P10D[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
 
-static double p_dbl_slow(const char *s, const char *e, const char *col) {
+static __attribute__((cold)) double p_dbl_slow(const char *s, const char *e, const char *col) {
     char buf[128];
     size_t n = (size_t)(e - s);
     if (n == 0 || n >= sizeof buf) bad_value("double", col, s, e);
@@ -527,7 +528,7 @@ static inline double round_dbl(double v, int64_t n) {
 
 static char *ob;
 static size_t obn, obcap;
-static void ob_flush(void) { if (obn) fwrite(ob, 1, obn, stdout); obn = 0; }
+static __attribute__((cold)) void ob_flush(void) { if (obn) fwrite(ob, 1, obn, stdout); obn = 0; }
 static inline void ob_need(size_t n) {
     if (obn + n > obcap) {
         if (g_format == 0) ob_flush();
@@ -537,14 +538,14 @@ static inline void ob_need(size_t n) {
 static inline void ob_put(const char *s, size_t n) { ob_need(n); memcpy(ob + obn, s, n); obn += n; }
 static inline void ob_ch(char c) { ob_need(1); ob[obn++] = c; }
 
-static void ob_u128(unsigned __int128 v) {
+static __attribute__((cold)) void ob_u128(unsigned __int128 v) {
     char b[48];
     int i = 48;
     do { b[--i] = (char)('0' + (int)(v % 10)); v /= 10; } while (v);
     ob_put(b + i, (size_t)(48 - i));
 }
-static void out_int(i128 v) { if (v < 0) { ob_ch('-'); ob_u128((unsigned __int128)0 - (unsigned __int128)v); } else ob_u128((unsigned __int128)v); }
-static void out_dec(i128 v, int scale) {
+static __attribute__((cold)) void out_int(i128 v) { if (v < 0) { ob_ch('-'); ob_u128((unsigned __int128)0 - (unsigned __int128)v); } else ob_u128((unsigned __int128)v); }
+static __attribute__((cold)) void out_dec(i128 v, int scale) {
     unsigned __int128 a = v < 0 ? (unsigned __int128)0 - (unsigned __int128)v : (unsigned __int128)v;
     if (v < 0) ob_ch('-');
     unsigned __int128 p = 1;
@@ -558,7 +559,7 @@ static void out_dec(i128 v, int scale) {
         ob_put(b, (size_t)scale);
     }
 }
-static int fmt_dbl(char *out, double v) {
+static __attribute__((cold)) int fmt_dbl(char *out, double v) {
     if (isnan(v)) return sprintf(out, "nan");
     if (isinf(v)) return sprintf(out, v < 0 ? "-inf" : "inf");
     if (v == 0) return sprintf(out, signbit(v) ? "-0.0" : "0.0");
@@ -601,8 +602,8 @@ static int fmt_dbl(char *out, double v) {
     *o = 0;
     return (int)(o - out);
 }
-static void out_dbl(double v) { char b[64]; int n = fmt_dbl(b, v); ob_put(b, (size_t)n); }
-static void out_date(int32_t z) {
+static __attribute__((cold)) void out_dbl(double v) { char b[64]; int n = fmt_dbl(b, v); ob_put(b, (size_t)n); }
+static __attribute__((cold)) void out_date(int32_t z) {
     int y, m, d;
     civil_from_days(z, &y, &m, &d);
     char b[32];
@@ -611,9 +612,9 @@ static void out_date(int32_t z) {
     else n = sprintf(b, "%d-%02d-%02d", y, m, d);
     ob_put(b, (size_t)n);
 }
-static void out_ts(int32_t z) { out_date(z); ob_put(" 00:00:00", 9); }
-static void out_bool(int v) { if (v) ob_put("true", 4); else ob_put("false", 5); }
-static void out_str(str_t s) {
+static __attribute__((cold)) void out_ts(int32_t z) { out_date(z); ob_put(" 00:00:00", 9); }
+static __attribute__((cold)) void out_bool(int v) { if (v) ob_put("true", 4); else ob_put("false", 5); }
+static __attribute__((cold)) void out_str(str_t s) {
     if (g_format == 1) { ob_put(s.p, (size_t)s.n); return; }
     int q = s.n == 0;
     for (int64_t i = 0; i < s.n && !q; i++) { char c = s.p[i]; if (c == ',' || c == '"' || c == '\n' || c == '\r') q = 1; }
@@ -630,7 +631,7 @@ static const char **g_colnames;
 static const char **g_coltypes;
 static const int *g_colright;
 
-static void out_begin(int ncols, const char **names, const char **types, const int *right) {
+static __attribute__((cold)) void out_begin(int ncols, const char **names, const char **types, const int *right) {
     g_ncols = ncols;
     g_colnames = names;
     g_coltypes = types;
@@ -651,14 +652,14 @@ static inline void out_sep(int i) {
 }
 static inline void out_eol(void) { if (g_format == 0) ob_ch('\n'); }
 
-static size_t disp_w(const char *s, size_t n) { size_t c = 0; for (size_t i = 0; i < n; i++) c += ((unsigned char)s[i] & 0xC0) != 0x80; return c; }
-static void rep(FILE *o, const char *s, size_t n) { for (size_t i = 0; i < n; i++) fputs(s, o); }
-static void tbl_line(FILE *o, size_t *w, const char *l, const char *m, const char *r) {
+static __attribute__((cold)) size_t disp_w(const char *s, size_t n) { size_t c = 0; for (size_t i = 0; i < n; i++) c += ((unsigned char)s[i] & 0xC0) != 0x80; return c; }
+static __attribute__((cold)) void rep(FILE *o, const char *s, size_t n) { for (size_t i = 0; i < n; i++) fputs(s, o); }
+static __attribute__((cold)) void tbl_line(FILE *o, size_t *w, const char *l, const char *m, const char *r) {
     fputs(l, o);
     for (int i = 0; i < g_ncols; i++) { rep(o, "\xe2\x94\x80", w[i] + 2); fputs(i + 1 < g_ncols ? m : r, o); }
     fputc('\n', o);
 }
-static void tbl_cell(FILE *o, const char *s, size_t n, size_t w, int right) {
+static __attribute__((cold)) void tbl_cell(FILE *o, const char *s, size_t n, size_t w, int right) {
     size_t d = disp_w(s, n);
     fputs("\xe2\x94\x82 ", o);
     if (right) rep(o, " ", w - d);
@@ -666,7 +667,7 @@ static void tbl_cell(FILE *o, const char *s, size_t n, size_t w, int right) {
     if (!right) rep(o, " ", w - d);
     fputc(' ', o);
 }
-static void out_end(void) {
+static __attribute__((cold)) void out_end(void) {
     if (g_format == 0) { ob_flush(); fflush(stdout); return; }
     int nc = g_ncols;
     size_t nrows = nc ? g_ncells / (size_t)nc : 0;
@@ -702,22 +703,34 @@ static void out_end(void) {
     fflush(o);
 }
 
-static void usage(const char *prog, int nfiles, file_t **files) {
+#if HAVE_X86
+static int has_avx2(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+    if (!(c & (1u << 27)) || !(c & (1u << 28))) return 0;
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) != 6) return 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    return (b & (1u << 5)) && (b & (1u << 3)) && (b & (1u << 8));
+}
+#endif
+
+static __attribute__((cold)) void usage(const char *prog, int nfiles, file_t **files) {
     fprintf(stderr, "usage: %s [-t threads] [--format csv|table] [--time] [--simd avx2|sse2|swar]", prog);
     for (int i = 0; i < nfiles; i++) fprintf(stderr, " [%s]", files[i]->path);
     fputc('\n', stderr);
     exit(2);
 }
 
-static void rt_init(int argc, char **argv, file_t **files, int nfiles) {
+static __attribute__((cold)) void rt_init(int argc, char **argv, file_t **files, int nfiles) {
     g_t0 = now_sec();
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
     g_nthreads = nc > 0 ? (int)nc : 1;
     const char *env = getenv("SQL2BIN_THREADS");
     if (env && atoi(env) > 0) g_nthreads = atoi(env);
 #if HAVE_X86
-    __builtin_cpu_init();
-    g_simd = __builtin_cpu_supports("avx2") ? 2 : 1;
+    g_simd = has_avx2() ? 2 : 1;
 #else
     g_simd = 0;
 #endif
@@ -786,7 +799,7 @@ static str_t s_from_date(int32_t z) { int y, m, d; civil_from_days(z, &y, &m, &d
 static str_t s_from_bool(int v) { return v ? (str_t){"true", 4} : (str_t){"false", 5}; }
 static str_t s_from_ts(int32_t z) { str_t d = s_from_date(z); char *p = arena_alloc((size_t)d.n + 9); memcpy(p, d.p, (size_t)d.n); memcpy(p + d.n, " 00:00:00", 9); return (str_t){p, d.n + 9}; }
 
-static void overflow(void) { die("numeric overflow in arithmetic"); }
+static __attribute__((cold)) void overflow(void) { die("numeric overflow in arithmetic"); }
 static inline int64_t ck_mul(int64_t a, int64_t b) { int64_t r; if (__builtin_mul_overflow(a, b, &r)) overflow(); return r; }
 static inline int64_t ck_add(int64_t a, int64_t b) { int64_t r; if (__builtin_add_overflow(a, b, &r)) overflow(); return r; }
 static inline int64_t ck_sub(int64_t a, int64_t b) { int64_t r; if (__builtin_sub_overflow(a, b, &r)) overflow(); return r; }
