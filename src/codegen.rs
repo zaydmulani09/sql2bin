@@ -843,6 +843,16 @@ static inline void r_heap(Ctx *cx, const R *r, size_t k) {
         let _ = writeln!(out, "{}const {} v{} = {};", ind, col.ty.cty(), c, parse_c(col.ty, slot, &col.name));
     }
 
+    fn ensure_parsed(&self, t: usize, e: &TE, parsed: &mut BTreeSet<usize>, ind: &str, out: &mut String) {
+        let mut need = BTreeSet::new();
+        cols_of(e, t, &mut need);
+        for c in need {
+            if parsed.insert(c) {
+                self.emit_parse(t, c, ind, out);
+            }
+        }
+    }
+
     fn row_params(&self, t: usize) -> &'static str {
         if self.p.tables[t].parquet {
             "Ctx *cx, void *const *cols, size_t i"
@@ -1016,14 +1026,12 @@ static void build_index_{li}(Ctx *cxs) {{
             }
             let _ = writeln!(s, "    if (!{}) return;", self.ce(f, &colf, "g"));
         }
-        for &c in &self.parse[pt] {
-            if parsed.insert(c) {
-                self.emit_parse(pt, c, "    ", &mut s);
-            }
-        }
         let mut ind = String::from("    ");
         for (li, l) in p.levels.iter().enumerate() {
             let mut hk = Vec::new();
+            for e in &l.probe_keys {
+                self.ensure_parsed(pt, e, &mut parsed, &ind, &mut s);
+            }
             for (k, e) in l.probe_keys.iter().enumerate() {
                 let _ = writeln!(s, "{}const {} pk{}_{} = {};", ind, e.ty().cty(), li, k, self.ce(e, &colf, "g"));
                 hk.push((e.ty(), format!("pk{}_{}", li, k)));
@@ -1035,8 +1043,20 @@ static void build_index_{li}(Ctx *cxs) {{
             let _ = writeln!(s, "{}const B{li} *b{li} = &J{li}.rows[j{li} - 1];", ind, li = li);
             let _ = writeln!(s, "{}if (b{li}->h != h{li} || !({})) continue;", ind, eqs.join(" && "), li = li);
             for r in &l.resid {
+                self.ensure_parsed(pt, r, &mut parsed, &ind, &mut s);
                 let _ = writeln!(s, "{}if (!{}) continue;", ind, self.ce(r, &colf, "g"));
             }
+        }
+        let mut finals: Vec<TE> = Vec::new();
+        if p.is_agg {
+            finals.extend(self.stage1_keys.iter().cloned());
+            finals.extend(p.aggs.iter().filter_map(|a| a.arg.clone()));
+        } else {
+            finals.extend(p.outputs.iter().map(|(_, o)| o.clone()));
+            finals.extend(p.order.iter().filter_map(|(o, _)| if let OrdKey::Expr(e) = o { Some(e.clone()) } else { None }));
+        }
+        for e in &finals {
+            self.ensure_parsed(pt, e, &mut parsed, &ind, &mut s);
         }
         if p.is_agg {
             let keys = self.stage1_keys.clone();
